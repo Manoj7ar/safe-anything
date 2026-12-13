@@ -132,6 +132,7 @@ fn read_flow<'a>(
     parent: &'a str,
     key: &'a str,
     scripts: &mut Vec<QuotedScript>,
+    quoted_values: &mut Vec<(usize, usize)>,
 ) -> usize {
     let bytes = src.as_bytes();
     let mut levels: Vec<FlowLevel> = Vec::new();
@@ -189,6 +190,9 @@ fn read_flow<'a>(
                 let to = scalar_end(bytes, at);
                 at = to + usize::from(quoted);
                 scalar = src[from..to].trim_end();
+                if quoted {
+                    quoted_values.push((from, to));
+                }
                 if quoted && one_line_script(above, owner) {
                     scripts.push(QuotedScript {
                         start: from,
@@ -209,10 +213,20 @@ struct Layout {
     lines: Vec<Held>,
     /// In file order.
     quoted_scripts: Vec<QuotedScript>,
+    /// Every quoted value, from after its opening quote to its closing one, in file order.
+    quoted: Vec<(usize, usize)>,
+}
+
+impl Layout {
+    fn in_quotes(&self, at: usize) -> bool {
+        let next = self.quoted.partition_point(|&(_, end)| end <= at);
+        self.quoted.get(next).is_some_and(|&(start, _)| start <= at)
+    }
 }
 
 fn workflow_layout(text: &Text) -> Layout {
     let mut quoted_scripts = Vec::new();
+    let mut quoted = Vec::new();
     // Where the quoted value, `{ ... }` or `[ ... ]` being read ends.
     let mut read_to = 0;
     let mut lines = vec![Held::Data; text.line_of(text.src.len()) + 1];
@@ -290,9 +304,17 @@ fn workflow_layout(text: &Text) -> Layout {
             let mut owners = keys.iter().rev().map(|k| k.1);
             let key = owners.next().unwrap_or("");
             let parent = owners.next().unwrap_or("");
-            read_to = read_flow(text.src, start, parent, key, &mut quoted_scripts);
+            read_to = read_flow(
+                text.src,
+                start,
+                parent,
+                key,
+                &mut quoted_scripts,
+                &mut quoted,
+            );
         } else if value.starts_with(['\'', '"']) {
             read_to = scalar_end(text.src.as_bytes(), start);
+            quoted.push((start + 1, read_to));
             if script {
                 // `afterBuild: "..."` is a script only on the lines below the key.
                 let below = *held != Held::Script;
@@ -328,6 +350,7 @@ fn workflow_layout(text: &Text) -> Layout {
     Layout {
         lines,
         quoted_scripts,
+        quoted,
     }
 }
 
@@ -378,7 +401,8 @@ pub static RULES: &[Rule] = &[
         "config.docker-unpinned-image",
         Low,
         dockerfile,
-        r"(?mi)^FROM\s+(?:--platform=\S+\s+)?[^\s:@$]+(?::latest)?(?:\s+AS\s+\S+)?\s*$",
+        // A registry host may carry a port before the first `/`, like localhost:5000/app (#416).
+        r"(?mi)^FROM\s+(?:--platform=\S+\s+)?(?:[^\s:@$/]+:\d+/)?[^\s:@$]+(?::latest)?(?:\s+AS\s+\S+)?\s*$",
         Some(r"(?i)^FROM\s+scratch\b"),
         "The base image has no version tag (or uses latest), so builds change without notice.",
         "Pin a version tag, ideally with a digest (image:1.2@sha256:...)."
@@ -387,7 +411,8 @@ pub static RULES: &[Rule] = &[
         "config.docker-secret-env",
         High,
         dockerfile,
-        r#"(?mi)^(?:ENV|ARG)[ \t]+(?:\w+=(?:"[^"\n]*"|'[^'\n]*'|[^\s"'])*(?:[ \t]+|[ \t]*\\\r?\n[ \t]*))*\w*(?:PASSWORD|SECRET|TOKEN|API_?KEY|PRIVATE_KEY)\w*(?:=((?:"[^$"\n][^"\n]*"?|'[^$'\n][^'\n]*'?|[^\s$"'](?:"[^"\n]*"|'[^'\n]*'|[^\s"'])*))|[ \t]+((?:[^\s$"']|["'][^$"'])[^\n]*))"#,
+        // Short names count too: PASSWD anywhere, PASS or PWD as the last part, like DB_PASS (#430).
+        r#"(?mi)^(?:ENV|ARG)[ \t]+(?:\w+=(?:"[^"\n]*"|'[^'\n]*'|[^\s"'])*(?:[ \t]+|[ \t]*\\\r?\n[ \t]*))*(?:\w*(?:PASSWORD|PASSWD|SECRET|TOKEN|API_?KEY|PRIVATE_KEY)\w*|\w+_(?:PASS|PWD))(?:=((?:"[^$"\n][^"\n]*"?|'[^$'\n][^'\n]*'?|[^\s$"'](?:"[^"\n]*"|'[^'\n]*'|[^\s"'])*))|[ \t]+((?:[^\s$"']|["'][^$"'])[^\n]*))"#,
         None,
         "A secret is baked into the image; anyone who pulls it can read it from the layers.",
         "Pass secrets at run time, or use BuildKit secrets (RUN --mount=type=secret)."
@@ -396,16 +421,16 @@ pub static RULES: &[Rule] = &[
         "config.docker-add-url",
         Low,
         dockerfile,
-        r"(?mi)^ADD\s+https?://",
-        None,
+        r"(?mi)^ADD\s+(?:--\S+\s+)*https?://",
+        Some(r"(?i)\s--checksum="),
         "ADD downloads a remote file at build time without checking it.",
-        "Download with curl and verify a checksum, or COPY a vendored file."
+        "Use ADD --checksum=sha256:..., download with curl and verify a checksum, or COPY a vendored file."
     ),
     rule!(
         "config.docker-root-user",
         Medium,
         dockerfile,
-        r"(?mi)^USER[ \t]+(?:root|0)(?::\S*)?[ \t]*\r?$",
+        r"(?mi)^[ \t]*USER[ \t]+(?:root|0)(?::[^#\s]*)?(?:[ \t]+#[^\r\n]*|[ \t]*)\r?$",
         None,
         "The container runs as root, so a break-out starts with full privileges.",
         "Create an unprivileged user and switch to it with USER."
@@ -431,7 +456,7 @@ pub static RULES: &[Rule] = &[
     rule!(
         "config.gha-unpinned-action",
         Medium,
-        workflow,
+        workflow_or_action,
         r#"(?m)^[ \t]*(?:-[ \t]+)?["']?uses["']?[ \t]*:[ \t]*["']?[\w.\-]+/[\w./\-]+@(?:main|master|dev|develop|HEAD|latest)(?:["'\s]|$)"#,
         None,
         "A third-party action runs from a moving branch, so any push to it runs in your CI with your secrets.",
@@ -460,16 +485,31 @@ pub static RULES: &[Rule] = &[
         "config.k8s-host-access",
         High,
         yaml,
-        r#"(?m)(?:^[ \t]*(?:-[ \t]+)?|[{,][ \t]*)["']?host(?:Network|PID|IPC)["']?[ \t]*:[ \t]*(?:(?i:true)\b|"(?i:true)"|'(?i:true)')"#,
+        // Kubernetes `hostNetwork: true`, or Compose `network_mode: host` (not `host-gateway`).
+        r#"(?m)(?:^[ \t]*(?:-[ \t]+)?|[{,][ \t]*)["']?(?:host(?:Network|PID|IPC)["']?[ \t]*:[ \t]*(?:(?i:true)\b|"(?i:true)"|'(?i:true)')|(?:network_mode|pid|ipc)["']?[ \t]*:[ \t]*(?:"host"|'host'|host(?:[ \t]*[,}]|[ \t]+#|[ \t]*\r?$)))"#,
         None,
-        "The pod shares the host's network, process or IPC namespace.",
-        "Remove hostNetwork/hostPID/hostIPC unless the workload truly needs it."
+        "The pod or container shares the host's network, process or IPC namespace.",
+        "Remove hostNetwork/hostPID/hostIPC, or network_mode/pid/ipc: host in Compose, unless the workload truly needs it."
+    ),
+    rule!(
+        "config.docker-socket-mount",
+        High,
+        yaml,
+        // The host side of the mount has to be the socket: a Compose short volume
+        // (`- /var/run/docker.sock:/var/run/docker.sock:ro`, also with a `${VAR:-default}`), a
+        // Compose long volume `source:`, or a Kubernetes `hostPath` `path:`. The container side
+        // (`target:`, `mountPath:`) is left out, so each mount is reported once. Docker, containerd
+        // and Podman sockets all hand over the host.
+        r#"(?m)(?:(?:^[ \t]*-[ \t]+|^[^#\n]*?[\[,][ \t]*)["']?(?:(?:/var)?/run/(?:docker\.sock|containerd/containerd\.sock|podman/podman\.sock)|\$\{\w+:?-(?:/var)?/run/(?:docker\.sock|containerd/containerd\.sock|podman/podman\.sock)\})["']?[ \t]*:|(?:^[ \t]*(?:-[ \t]+)?|[{,][ \t]*)["']?(?:source|path)["']?[ \t]*:[ \t]*["']?(?:/var)?/run/(?:docker\.sock|containerd/containerd\.sock|podman/podman\.sock)["']?[ \t]*(?:[,}#]|\r?$))"#,
+        None,
+        "The host's container socket is mounted into a container, which gives it root on the host (read-only does not limit the API).",
+        "Remove the socket mount. If a tool needs the API, use a socket proxy that allows only the calls it needs, or rootless mode."
     ),
     rule!(
         "config.tf-open-ingress",
         Medium,
         terraform,
-        r#"\b(?:(?:ipv6_)?cidr_blocks\s*=\s*\[|cidr_ipv[46]\s*=\s*")"#,
+        r#"\b(?:(?:ipv6_)?cidr_blocks\s*=\s*\[|source_ranges\s*=\s*\[|cidr_ipv[46]\s*=\s*")"#,
         None,
         "A network rule is open to the whole internet.",
         "Limit the CIDR to known addresses, especially for SSH, RDP and databases. Ignore for public web ports or egress."
@@ -510,11 +550,28 @@ pub static RULES: &[Rule] = &[
         "A database's storage is not encrypted at rest, so its snapshots and backups are not encrypted either.",
         "Set storage_encrypted = true, with a kms_key_id if you manage your own keys."
     ),
+    // `autoindex on;` does not only sit at the start of a line: nginx does not care about
+    // lines, so a short block is often written as `location /files { autoindex on; }` or
+    // `location /static { root /srv; autoindex on; }`. The optional group walks the same
+    // line back to the `{` or `;` that opens the directive.
+    //
+    // The prefix is read as whole quoted values plus runs of ordinary characters rather
+    // than as bare text, so a `#`, `{` or `;` inside `"..."` or `'...'` is part of a value
+    // and not a comment or a separator: `add_header X-Test "{ autoindex on; }";` is not
+    // directory listing, while `add_header X-Test "#tag"; autoindex on;` is. A `#` outside
+    // quotes still ends the walk, so a commented-out `# location / { autoindex on; }` is
+    // left alone, and because the separator must be a `{` or a `;` rather than a word
+    // character, `fancy_autoindex on;` stays quiet too.
+    //
+    // An unterminated quote therefore fails closed: the walk cannot pass the `"`, so a
+    // directive after it is missed rather than reported against the wrong evidence.
+    //
+    // No lookbehind: the `regex` crate has none, so the separator is consumed.
     rule!(
         "config.nginx-autoindex",
         Low,
         server_conf,
-        r"(?m)^[ \t]*autoindex\s+on\s*;",
+        r#"(?m)^(?:(?:"(?:[^"\\\r\n]|\\.)*"|'(?:[^'\\\r\n]|\\.)*'|[^#'"\r\n])*[{;])?[ \t]*autoindex\s+on\s*;"#,
         None,
         "Directory listing is on, so every file in the folder can be browsed.",
         "Set autoindex off."
@@ -523,7 +580,7 @@ pub static RULES: &[Rule] = &[
         "config.weak-tls-version",
         Medium,
         server_conf,
-        r#"(?i)(?:ssl_protocols|SSLProtocol)[^;\n]*\b(?:SSLv[23]|TLSv1|TLSv1\.1)(?:\s|;|$|["'])"#,
+        r#"(?i)(?:ssl_protocols|SSLProtocol)[^;\n]*\b(?:SSLv[23]|TLSv1|TLSv1\.1)(?:\s|;|$|["'])|SSLProtocol[^;\n]*\ball(?:\s|$|["'])"#,
         None,
         "Old TLS or SSL versions are enabled; they have known attacks.",
         "Allow only TLSv1.2 and TLSv1.3."
@@ -552,6 +609,14 @@ static STEP_KEY: LazyLock<Regex> =
 static PUBLIC_ACCESS_OFF: LazyLock<Regex> =
     LazyLock::new(|| rule_regex("config.tf-public-access-block"));
 static OPEN_CIDR: LazyLock<Regex> = LazyLock::new(|| rule_regex("config.tf-open-ingress"));
+static EGRESS_TYPE: LazyLock<Regex> = LazyLock::new(|| {
+    let comment = r"/\*(?:[^*]|\*+[^*/])*\*+/";
+    let gap = format!(r"(?:[ \t]|{comment})*");
+    Regex::new(&format!(
+        r#"(?m)^{gap}(type){gap}={gap}"egress"{gap}(?:\r?$|#|//)"#
+    ))
+    .unwrap()
+});
 static PUBLIC_ACL: LazyLock<Regex> = LazyLock::new(|| rule_regex("config.tf-public-bucket"));
 // The `github` fields an outsider writes.
 static GHA_OUTSIDE: LazyLock<Regex> = LazyLock::new(|| {
@@ -1048,6 +1113,8 @@ pub struct HclWalk {
 struct FileFacts {
     layout: Option<Layout>,
     docker: Option<DockerFacts>,
+    // Header positions of standalone security group rules whose complete type is "egress".
+    egress_rule_headers: Option<HashSet<usize>>,
 }
 
 #[derive(Default)]
@@ -1115,9 +1182,10 @@ impl HclWalk {
         self.walk_to(src, at)
     }
 
-    /// Whether byte `at` (after a `walk_to` that returned true) is inside an `egress` block.
-    fn in_egress(&self, src: &str) -> bool {
-        self.open.iter().any(|&(s, e)| {
+    /// Whether byte `at` (after a `walk_to` that returned true) is inside an `egress` block or
+    /// a standalone security group rule whose `type` is `egress`.
+    fn in_egress(&mut self, src: &str) -> bool {
+        if self.open.iter().any(|&(s, e)| {
             let header = src[s..e].rsplit('}').next().unwrap_or("");
             let mut words = header.split_whitespace().map(|w| w.trim_matches('"'));
             match words.next() {
@@ -1125,7 +1193,16 @@ impl HclWalk {
                 Some("dynamic") => words.next() == Some("egress"),
                 _ => false,
             }
-        })
+        }) {
+            return true;
+        }
+        let Some(&(header_start, _)) = self.open.first() else {
+            return false;
+        };
+        self.facts
+            .egress_rule_headers
+            .get_or_insert_with(|| standalone_egress_headers(src))
+            .contains(&header_start)
     }
 
     /// Reads up to byte `at`; false when `at` is inside a comment, string or heredoc.
@@ -1209,6 +1286,28 @@ impl HclWalk {
         self.over_from = None;
         true
     }
+}
+
+/// Read standalone egress rules once. Matches arrive in source order, so the walk reads the
+/// file only once in total, including when the type follows the CIDR.
+fn standalone_egress_headers(src: &str) -> HashSet<usize> {
+    let mut walk = HclWalk::default();
+    let mut headers = HashSet::new();
+    for cap in EGRESS_TYPE.captures_iter(src) {
+        let type_start = cap.get(1).unwrap().start();
+        let Some(header) = walk.block_at(src, type_start) else {
+            continue;
+        };
+        let header = hcl_header_without_comments(header);
+        let mut words = header.split_whitespace().map(|w| w.trim_matches('"'));
+        if words.next() == Some("resource")
+            && words.next() == Some("aws_security_group_rule")
+            && let Some((header_start, _)) = walk.header
+        {
+            headers.insert(header_start);
+        }
+    }
+    headers
 }
 
 /// Whether the list that opens at `src[open]` holds `cidr` as one of its strings. Strings and
@@ -1398,7 +1497,14 @@ pub fn keep(file: &FileInfo, text: &Text, f: &Finding, hcl: &mut HclWalk) -> boo
             } else {
                 &HOST_ACCESS
             };
-            rule.is_match(code)
+            let start = text.line_start(f.line);
+            let layout = hcl
+                .facts
+                .layout
+                .get_or_insert_with(|| workflow_layout(text));
+            // Not `command: "echo {privileged: true}"`, which only holds the text.
+            rule.find_iter(code)
+                .any(|m| !layout.in_quotes(start + m.start()))
         }
         "config.tf-open-ingress" => {
             let line = text.line(f.line);
@@ -1426,9 +1532,15 @@ pub fn keep(file: &FileInfo, text: &Text, f: &Finding, hcl: &mut HclWalk) -> boo
                     } else {
                         "0.0.0.0/0"
                     };
-                    hcl.in_code(text.src, at)
-                        && !hcl.in_egress(text.src)
-                        && hcl_list_has(text.src, start + m.end() - 1, cidr)
+                    let open = start + m.end() - 1;
+                    // A Google firewall's `source_ranges` takes IPv4 and IPv6 in one list.
+                    let open_to_world = if m.as_str().starts_with("source_ranges") {
+                        hcl_list_has(text.src, open, "0.0.0.0/0")
+                            || hcl_list_has(text.src, open, "::/0")
+                    } else {
+                        hcl_list_has(text.src, open, cidr)
+                    };
+                    hcl.in_code(text.src, at) && open_to_world && !hcl.in_egress(text.src)
                 }
             })
         }
@@ -1995,6 +2107,36 @@ mod tests {
             (true, true),
             (true, true),
             (false, false),
+            (true, false),
+        ];
+        let mut walk = HclWalk::default();
+        for (&at, want) in offsets.iter().zip(want) {
+            assert_eq!(read(&mut walk, at), want, "{at}");
+        }
+        for (&at, want) in offsets.iter().zip(want).rev() {
+            assert_eq!(read(&mut walk, at), want, "{at}");
+        }
+    }
+
+    #[test]
+    fn hcl_walk_knows_security_group_rule_egress_before_or_after_cidr() {
+        let src = "resource \"aws_security_group_rule\" \"before\" {\n  type = \"egress\"\n  cidr_blocks = [\"0.0.0.0/0\"]\n}\nresource \"aws_security_group_rule\" \"after\" {\n  ipv6_cidr_blocks = [\"::/0\"]\n  type = \"egress\"\n}\nresource \"aws_security_group_rule\" \"ingress\" {\n  type = \"ingress\"\n  cidr_blocks = [\"0.0.0.0/0\"]\n}\nresource \"aws_security_group_rule\" \"untyped\" {\n  cidr_blocks = [\"0.0.0.0/0\"]\n}\nresource \"aws_security_group_rule\" \"commented\" {\n  type = \"egress\" /* direction */\n  cidr_blocks = [\"0.0.0.0/0\"]\n}\nresource \"aws_security_group_rule\" \"starred\" {\n  type = \"egress\" /* allow * outbound */\n  cidr_blocks = [\"0.0.0.0/0\"]\n}\nresource \"aws_security_group_rule\" \"conditional\" {\n  type = \"egress\" /* direction */ == \"egress\" ? \"ingress\" : \"egress\"\n  cidr_blocks = [\"0.0.0.0/0\"]\n}\nresource \"aws_security_group_rule\" \"token_comments\" {\n  /* dir */ type /* a */ = /* b */ \"egress\" /* c */\n  cidr_blocks = [\"0.0.0.0/0\"]\n}\nresource /* direction */ \"aws_security_group_rule\" \"header_comment\" {\n  type = \"egress\"\n  cidr_blocks = [\"0.0.0.0/0\"]\n}\nresource \"aws_security_group_rule\" \"two_comment_conditional\" {\n  type = \"egress\" /* x */ == \"egress\" ? \"ingress\" : \"egress\" /* y */\n  cidr_blocks = [\"0.0.0.0/0\"]\n}\n";
+        let offsets: Vec<usize> = OPEN_CIDR.find_iter(src).map(|m| m.start()).collect();
+        assert_eq!(offsets.len(), 10);
+        let read = |walk: &mut HclWalk, at: usize| {
+            let code = walk.in_code(src, at);
+            (code, code && walk.in_egress(src))
+        };
+        let want = [
+            (true, true),
+            (true, true),
+            (true, false),
+            (true, false),
+            (true, true),
+            (true, true),
+            (true, false),
+            (true, true),
+            (true, true),
             (true, false),
         ];
         let mut walk = HclWalk::default();

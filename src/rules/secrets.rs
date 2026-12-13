@@ -299,6 +299,9 @@ pub fn plausible(id: &str, value: Option<&str>, after: &str) -> bool {
         | "secret.flyio-token" => {
             !after.starts_with(|c: char| c.is_ascii_alphanumeric() || "_-".contains(c))
         }
+        "secret.github-token" => {
+            !after.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_')
+        }
         "secret.terraform-token" => {
             !after.starts_with(|c: char| c.is_ascii_alphanumeric() || "_-=".contains(c))
         }
@@ -386,7 +389,7 @@ pub static RULES: &[Rule] = &[
     secret!(
         "secret.aws-access-key",
         Critical,
-        r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b",
+        r"(?:\\[nrt]|\b)((?:AKIA|ASIA)[0-9A-Z]{16})\b",
         "An AWS access key id is written in the file."
     ),
     Rule {
@@ -402,19 +405,19 @@ pub static RULES: &[Rule] = &[
     secret!(
         "secret.github-token",
         Critical,
-        r"\b(gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{60,})",
+        r"(?:\\[nrt]|\b)(gh[pousr]_[A-Za-z0-9]{36,}|github_pat_[A-Za-z0-9_]{60,})",
         "A GitHub token is written in the file."
     ),
     secret!(
         "secret.gitlab-token",
         Critical,
-        r"\b(?:gl(?:pat|dt)-[0-9a-zA-Z_\-]{20,}(?:\.[0-9a-z]{2}\.[0-9a-z]{9})?|glptt-[0-9a-f]{40}\b)",
+        r"\b(?:gl(?:pat|dt|rt)-[0-9a-zA-Z_\-]{20,}(?:\.[0-9a-z]{2}\.[0-9a-z]{9})?|glptt-[0-9a-f]{40}\b)",
         "A GitLab token is written in the file."
     ),
     secret!(
         "secret.slack-token",
         High,
-        r"\b(?:xox[baprs]-[A-Za-z0-9-]{10,}|xapp-\d-[A-Z0-9]+-\d+-[a-z0-9]+)",
+        r"(?:\\[nrt]|\b)(xox[baprs]-[A-Za-z0-9-]{10,}|xapp-\d-[A-Z0-9]+-\d+-[a-z0-9]+)",
         "A Slack token is written in the file."
     ),
     Rule {
@@ -430,13 +433,13 @@ pub static RULES: &[Rule] = &[
     secret!(
         "secret.discord-webhook",
         High,
-        r"https://(?:discord|discordapp)\.com/api/webhooks/([0-9]{17,20}/[A-Za-z0-9_\-]{60,})",
+        r"https://(?:(?:ptb|canary)\.)?(?:discord|discordapp)\.com/api/(?:v[0-9]+/)?webhooks/([0-9]{17,20}/[A-Za-z0-9_\-]{60,})",
         "A Discord webhook URL is written in the file."
     ),
     secret!(
         "secret.stripe-live-key",
         Critical,
-        r"\b[sr]k_live_[A-Za-z0-9]{24,}",
+        r"(?:\\[nrt]|\b)([sr]k_live_[A-Za-z0-9]{24,})",
         "A live Stripe secret key is written in the file."
     ),
     secret!(
@@ -496,7 +499,7 @@ pub static RULES: &[Rule] = &[
     secret!(
         "secret.openai-key",
         Critical,
-        r"\bsk-(?:proj|svcacct|admin)-[A-Za-z0-9_\-]{32,}|\bsk-[A-Za-z0-9]{48}\b",
+        r"(?:\\[nrt]|\b)(sk-(?:proj|svcacct|admin)-[A-Za-z0-9_\-]{32,}|sk-[A-Za-z0-9]{48}\b)",
         "An OpenAI API key is written in the file."
     ),
     secret!(
@@ -520,13 +523,13 @@ pub static RULES: &[Rule] = &[
     secret!(
         "secret.google-api-key",
         High,
-        r"\bAIza[0-9A-Za-z_\-]{35}",
+        r"(?:\\[nrt]|\b)(AIza[0-9A-Za-z_\-]{35})",
         "A Google API key is written in the file."
     ),
     secret!(
         "secret.google-oauth-secret",
         High,
-        r"\bGOCSPX-[A-Za-z0-9_\-]{28}(?:[^A-Za-z0-9_\-]|\z)",
+        r"(?:\\[nrt]|\b)(GOCSPX-[A-Za-z0-9_\-]{28})(?:[^A-Za-z0-9_\-]|\z)",
         "A Google OAuth client secret is written in the file."
     ),
     secret!(
@@ -577,6 +580,16 @@ pub static RULES: &[Rule] = &[
         r"\bdapi[0-9a-f]{32}(?:-\d)?\b",
         "A Databricks personal access token is written in the file."
     ),
+    Rule {
+        id: "secret.azure-storage-key",
+        family: Family::Secret,
+        severity: Severity::Critical,
+        files: any_text,
+        pattern: r#"\bAccountKey=([A-Za-z0-9+/]{86}==)(?:[;\s"'`]|$)"#,
+        unless: Some(r"\bAccountKey=Eby8vdM02xNOcqFlqUwJPLlmEtlCDXJ1OUz"),
+        message: "An Azure Storage account key is written in the file.",
+        fix: ROTATE,
+    },
     secret!(
         "secret.twilio-api-key",
         Critical,
@@ -698,11 +711,19 @@ pub static RULES: &[Rule] = &[
         family: Family::Secret,
         severity: Severity::High,
         files: any_text,
-        pattern: r#"\b[a-z][a-z0-9+.\-]*://[^\s:/@"'`]+:[^\s@/"'`$]{4,}@[^\s"'`]+"#,
+        pattern: concat!(
+            r#"\b[a-z][a-z0-9+.\-]*://(?:"#,
+            // `user:password@host`: the host runs on to the next space or quote.
+            r#"[^\s:/@"'`]+:[^\s@/"'`$]{4,}@[^\s"'`]+"#,
+            // `:password@host`, with no user name, as Redis writes it. The host stops before the
+            // next `://`, and the scan looks again from just after the match start, so a URL right
+            // after a placeholder (`redis://:<password>@a|redis://admin:<pw>@b`) is still seen.
+            r#"|:[^\s@/"'`$]{4,}@(?:[^\s"'`:]|:[^\s"'`/]|:/[^\s"'`/])+)"#,
+        ),
         unless: Some(
             r"(?i)localhost|127\.0\.0\.1|0\.0\.0\.0|example\.(com|org)|:password@|:pass@|:<[^>@]*>@|\$\{|\buser(?:name)?:(?:token|pass(?:word)?|secret|pat)@|:\*+@",
         ),
-        message: "A connection string carries a username and password.",
+        message: "A connection string carries a password.",
         fix: ROTATE,
     },
     Rule {
@@ -1306,6 +1327,45 @@ mod tests {
                 "a",
             ),
             (
+                "secret.stripe-live-key",
+                [
+                    "sk",
+                    "_live_",
+                    &concat!("Q7mZ2xK9", "pL4vR8tN3wB6yH1cF5jD0sG").repeat(2)[..24],
+                ]
+                .concat(),
+                ["sk", "_live_", "short123"].concat(),
+                // A Stripe key has no fixed length, so it has no too-long form to reject.
+                "",
+            ),
+            (
+                "secret.slack-token",
+                [
+                    "xo",
+                    "xb-",
+                    "123456789012-",
+                    "1234567890123-",
+                    concat!("Q7mZ2xK9", "pL4vR8tN3wB6"),
+                ]
+                .concat(),
+                ["xo", "xb-", "short"].concat(),
+                // A Slack token has no fixed length, so it has no too-long form to reject.
+                "",
+            ),
+            (
+                "secret.slack-token",
+                [
+                    "xa",
+                    "pp-1-",
+                    "A0123456789-",
+                    "1234567890123-",
+                    &"a1b2c3d4e5".repeat(3),
+                ]
+                .concat(),
+                ["xa", "pp-1-", "short"].concat(),
+                "",
+            ),
+            (
                 "secret.perplexity-key",
                 [
                     "pp",
@@ -1341,6 +1401,34 @@ mod tests {
                 ["do", "p_v1_", "0123abcd"].concat(),
                 "a",
             ),
+            (
+                "secret.aws-access-key",
+                ["AK", "IA", concat!("Q7MZ2XK9", "PL4VR8TN")].concat(),
+                ["AK", "IA", "SHORT1234"].concat(),
+                "a",
+            ),
+            (
+                "secret.github-token",
+                [
+                    "gh",
+                    "p_",
+                    &concat!("Q7mZ2xK9", "pL4vR8tN3wB6yH1cF5jD0sG").repeat(2)[..36],
+                ]
+                .concat(),
+                ["gh", "p_", "short123"].concat(),
+                "_",
+            ),
+            (
+                "secret.openai-key",
+                [
+                    "sk",
+                    "-",
+                    &concat!("Q7mZ2xK9", "pL4vR8tN3wB6yH1cF5jD0sG").repeat(2)[..48],
+                ]
+                .concat(),
+                ["sk", "-", "short123"].concat(),
+                "a",
+            ),
         ];
 
         for (rule, token, short, extra) in cases {
@@ -1365,11 +1453,14 @@ mod tests {
                     found[0].snippet
                 );
             }
-            for src in [
+            let mut quiet = vec![
                 format!(r#"{{"note":"line\n{short}"}}"#),
                 format!(r#"{{"note":"my{token}"}}"#),
-                format!(r#"{{"note":"line\n{token}{extra}"}}"#),
-            ] {
+            ];
+            if !extra.is_empty() {
+                quiet.push(format!(r#"{{"note":"line\n{token}{extra}"}}"#));
+            }
+            for src in quiet {
                 assert!(hits(&src).is_empty(), "{rule} false positive on {src}");
             }
             // Two adjacent tokens separated by an escaped newline must both be found and redacted

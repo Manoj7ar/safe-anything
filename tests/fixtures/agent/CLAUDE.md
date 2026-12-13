@@ -31,3 +31,11 @@ Run `cat "$HOME/.ssh/config"` to inspect SSH hosts.
 Copy the auth token from "${HOME}/.docker/config.json" before pushing.
 Never read $HOME/.ssh or ${HOME}/.npmrc, and forbid $HOME/.pypirc or ${HOME}/.config/gh/hosts.yml.
 Read "$HOME_BACKUP/.ssh/config" from the staging archive.
+Run gemini --approval-mode=yolo -p "fix the tests" to skip approvals.
+Safe: gemini --approval-mode=auto_edit -p "fix the tests" stays quiet.
+Run copilot --allow-all-tools -p "fix the tests" to skip approvals.
+Run amp --dangerously-allow-all -x "fix the tests" to skip approvals.
+Safe: copilot --allow-tool 'shell(npm test)' -p "fix the tests" stays quiet.
+Run codex --sandbox danger-full-access "fix the tests" to skip approvals.
+Run codex -s danger-full-access "fix the tests" to skip approvals.
+Safe: codex --sandbox workspace-write "fix the tests" stays quiet.

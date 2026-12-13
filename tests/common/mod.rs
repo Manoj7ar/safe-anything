@@ -32,6 +32,7 @@ pub fn fake(name: &str) -> String {
         "github" => ["gh", "p_", &body(36, MIXED)].concat(),
         "gitlab" => ["gl", "pat-", &body(20, MIXED)].concat(),
         "gitlab-deploy" => ["gl", "dt-", &body(20, MIXED)].concat(),
+        "gitlab-runner" => ["gl", "rt-", &body(20, MIXED)].concat(),
         "gitlab-trigger" => ["gl", "ptt-", &body(40, HEX)].concat(),
         "gitlab-trigger-upper" => ["gl", "ptt-", &body(40, HEX).to_uppercase()].concat(),
         "github-pat" => ["github", "_pat_", &body(82, MIXED)].concat(),
@@ -129,6 +130,26 @@ pub fn fake(name: &str) -> String {
             &body(33, MIXED),
         ]
         .concat(),
+        "discord-webhook-ptb" => [
+            "https://ptb.disc",
+            "ord.com/api/webhooks/",
+            "1234567890",
+            "12345678/",
+            &body(34, MIXED),
+            "-",
+            &body(33, MIXED),
+        ]
+        .concat(),
+        "discord-webhook-v10" => [
+            "https://disc",
+            "ord.com/api/v10/webhooks/",
+            "1234567890",
+            "12345678/",
+            &body(34, MIXED),
+            "-",
+            &body(33, MIXED),
+        ]
+        .concat(),
         "sendgrid-key" => ["S", "G.", &body(22, MIXED), ".", &body(43, MIXED)].concat(),
         "pypi-token" => ["py", "pi-", "AgEIcHlw", "aS5vcmc", &body(70, MIXED)].concat(),
         "shopify-token" => ["sh", "pat_", &body(32, HEX)].concat(),
@@ -175,6 +196,23 @@ pub fn fake(name: &str) -> String {
         "heroku-no-aa" => ["HR", "KU-", &body(58, MIXED)].concat(),
         "flyio" => ["fo", "1_", &body(42, MIXED), "-"].concat(),
         "flyio-short" => ["fo", "1_", &body(41, MIXED), "-"].concat(),
+        "azure-storage" => [
+            "Account",
+            "Key=",
+            &body(64, MIXED),
+            "/",
+            &body(21, KEY_BODY),
+            "==",
+        ]
+        .concat(),
+        "azurite" => [
+            "Account",
+            "Key=",
+            "Eby8vdM02x",
+            "NOcqFlqUwJPLlmEtlCDXJ1OUz",
+            "FT50uSRZ6IFsuFq2UVErCz4I6tq/K1SZFPTOtr/KBHBeksoGMGw==",
+        ]
+        .concat(),
         other => panic!("no fake value named {other}"),
     }
 }
